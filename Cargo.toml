@@ -32,6 +32,7 @@ esp-idf-svc = { version = "0.53", features = [
 ] }
 # Remove `generic-queue-8` if you plan to use `embassy-time` WITH `embassy-executor`
 embassy-time = { version = "0.5", features = ["generic-queue-8"] }
+esp32-nimble = "0.13"
 
 [build-dependencies]
 embuild = "0.33.5"
