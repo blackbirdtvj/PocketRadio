@@ -3,7 +3,7 @@ use std::sync::{mpsc::Sender, Arc, Mutex};
 pub const BAND_FM: u8 = 0;
 pub const BAND_AM: u8 = 1;
 pub const BAND_SW: u8 = 2;
-pub const VOLUME_MAX: u8 = 63;
+pub const VOLUME_MAX: u8 = 100;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RadioState {
@@ -36,6 +36,7 @@ impl Default for RadioState {
 pub enum Cmd {
     SetFreq(u16),
     SetVolume(u8),
+    SetHeadphonesDetected(bool),
     SetBand(u8),
     SetPower(bool),
     SetBle(bool),

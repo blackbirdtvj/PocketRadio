@@ -35,7 +35,7 @@ impl StubRadio {
                     clear_status(&mut state);
                 }
             }
-            Cmd::SetBle(_) => {}
+            Cmd::SetHeadphonesDetected(_) | Cmd::SetBle(_) => {}
         }
     }
 

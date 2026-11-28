@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use esp32_nimble::{
+    cpfd::{ChrFormat, ChrUnit, Cpfd},
     utilities::{mutex::Mutex, BleUuid},
-    uuid128, BLECharacteristic, BLEServer, NimbleProperties, OnWriteArgs,
+    uuid128, BLECharacteristic, BLEServer, DescriptorProperties, NimbleProperties, OnWriteArgs,
 };
 
 use crate::state::{
@@ -52,6 +53,13 @@ impl RadioGatt {
         let power = service.create_characteristic(POWER_UUID, read_write_notify);
         let status = service.create_characteristic(STATUS_UUID, NimbleProperties::NOTIFY);
         let rds = service.create_characteristic(RDS_UUID, NimbleProperties::NOTIFY);
+
+        add_descriptors(&freq, b"Frequency", Some(ChrFormat::Uint16));
+        add_descriptors(&volume, b"Volume", Some(ChrFormat::Uint8));
+        add_descriptors(&band, b"Band", Some(ChrFormat::Uint8));
+        add_descriptors(&power, b"Power", Some(ChrFormat::Uint8));
+        add_descriptors(&status, b"Status", None);
+        add_descriptors(&rds, b"RDS", Some(ChrFormat::Utf8s));
 
         let freq_commands = commands.clone();
         let freq_state = state;
@@ -153,6 +161,24 @@ impl RadioGatt {
         self.power.lock().set_value(&[state.power as u8]);
         self.status.lock().set_value(&status_bytes(state));
         self.rds.lock().set_value(rds_bytes(&state.rds));
+    }
+}
+
+fn add_descriptors(characteristic: &Characteristic, name: &[u8], format: Option<ChrFormat>) {
+    let mut characteristic = characteristic.lock();
+    characteristic
+        .create_descriptor(BleUuid::Uuid16(0x2901), DescriptorProperties::READ)
+        .lock()
+        .set_value(name);
+
+    if let Some(format) = format {
+        characteristic.cpfd(Cpfd {
+            format,
+            exponent: 0,
+            unit: ChrUnit::Unitless,
+            name_space: 1,
+            description: 0,
+        });
     }
 }
 
