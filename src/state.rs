@@ -36,6 +36,7 @@ impl Default for RadioState {
 pub enum Cmd {
     SetFreq(u16),
     SetVolume(u8),
+    AdjustVolume(i32),
     SetHeadphonesDetected(bool),
     SetBand(u8),
     SetPower(bool),

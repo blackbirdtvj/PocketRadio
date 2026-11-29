@@ -9,7 +9,7 @@ use std::{
 use crate::{
     ble,
     settings::Settings,
-    state::{Cmd, CmdSender, SharedState},
+    state::{Cmd, CmdSender, SharedState, VOLUME_MAX},
 };
 use stub::StubRadio;
 
@@ -34,7 +34,7 @@ pub fn spawn(
         })
 }
 
-const VOLUME_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+const VOLUME_SAVE_DEBOUNCE: Duration = Duration::from_secs(10);
 
 type PendingVolume = (bool, u8, Instant);
 
@@ -66,6 +66,16 @@ fn run(
                 radio.apply(Cmd::SetVolume(volume));
                 send_volume_i2c(volume);
                 pending_volume = Some((headphones, volume, Instant::now()));
+            }
+            Ok(Cmd::AdjustVolume(delta)) => {
+                let current = state.lock().unwrap().volume;
+                let volume = (i32::from(current) + delta).clamp(0, i32::from(VOLUME_MAX)) as u8;
+                if volume != current {
+                    log::info!("processing volume change to {volume}");
+                    radio.apply(Cmd::SetVolume(volume));
+                    send_volume_i2c(volume);
+                    pending_volume = Some((headphones, volume, Instant::now()));
+                }
             }
             Ok(Cmd::SetHeadphonesDetected(detected)) => {
                 headphones = detected;

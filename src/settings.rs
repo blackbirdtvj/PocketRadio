@@ -23,6 +23,10 @@ impl Settings {
         let headphone_volume = nvs.get_u8(HEADPHONE_VOLUME_KEY)?.unwrap_or(10).min(100);
         let speaker_volume = nvs.get_u8(SPEAKER_VOLUME_KEY)?.unwrap_or(10).min(100);
 
+        log::info!(
+            "NVS read: BLE={ble_enabled}, headphone volume={headphone_volume}, speaker volume={speaker_volume}"
+        );
+
         Ok(Self {
             nvs,
             ble_enabled,
@@ -33,6 +37,7 @@ impl Settings {
 
     pub fn set_ble_enabled(&mut self, enabled: bool) -> Result<(), EspError> {
         self.nvs.set_u8(BLE_ENABLED_KEY, enabled as u8)?;
+        log::info!("NVS write: BLE={enabled}");
         self.ble_enabled = enabled;
         Ok(())
     }
@@ -53,6 +58,10 @@ impl Settings {
             self.nvs.set_u8(SPEAKER_VOLUME_KEY, volume)?;
             self.speaker_volume = volume;
         }
+        log::info!(
+            "NVS write: {} volume={volume}",
+            if headphones { "headphone" } else { "speaker" }
+        );
         Ok(())
     }
 }
