@@ -3,16 +3,23 @@ use esp_idf_svc::{
     sys::EspError,
 };
 
+use crate::state::{BandMemory, Mode, BAND_COUNT};
+
 const NAMESPACE: &str = "radio";
 const BLE_ENABLED_KEY: &str = "ble_enabled";
 const HEADPHONE_VOLUME_KEY: &str = "headphone_vol";
 const SPEAKER_VOLUME_KEY: &str = "speaker_vol";
+const BAND_STATE_KEY: &str = "band_state";
+const BAND_MEMORY_BYTES: usize = 8;
+const BAND_STATE_BYTES: usize = 1 + BAND_COUNT * BAND_MEMORY_BYTES;
 
 pub struct Settings {
     nvs: EspDefaultNvs,
     pub ble_enabled: bool,
     pub headphone_volume: u8,
     pub speaker_volume: u8,
+    pub last_band: u8,
+    pub band_memory: [Option<BandMemory>; BAND_COUNT],
 }
 
 impl Settings {
@@ -22,9 +29,15 @@ impl Settings {
         let ble_enabled = nvs.get_u8(BLE_ENABLED_KEY)?.unwrap_or(1) != 0;
         let headphone_volume = nvs.get_u8(HEADPHONE_VOLUME_KEY)?.unwrap_or(10).min(100);
         let speaker_volume = nvs.get_u8(SPEAKER_VOLUME_KEY)?.unwrap_or(10).min(100);
+        let (last_band, band_memory) = {
+            let mut bytes = [0; BAND_STATE_BYTES];
+            nvs.get_blob(BAND_STATE_KEY, &mut bytes)?
+                .and_then(decode_band_state)
+                .unwrap_or((0, [None; BAND_COUNT]))
+        };
 
         log::info!(
-            "NVS read: BLE={ble_enabled}, headphone volume={headphone_volume}, speaker volume={speaker_volume}"
+            "NVS read: BLE={ble_enabled}, headphone volume={headphone_volume}, speaker volume={speaker_volume}, band={last_band}"
         );
 
         Ok(Self {
@@ -32,6 +45,8 @@ impl Settings {
             ble_enabled,
             headphone_volume,
             speaker_volume,
+            last_band,
+            band_memory,
         })
     }
 
@@ -63,5 +78,78 @@ impl Settings {
             if headphones { "headphone" } else { "speaker" }
         );
         Ok(())
+    }
+
+    pub fn set_band_state(
+        &mut self,
+        band: u8,
+        memory: &[Option<BandMemory>; BAND_COUNT],
+    ) -> Result<(), EspError> {
+        let bytes = encode_band_state(band, memory);
+        self.nvs.set_blob(BAND_STATE_KEY, &bytes)?;
+        self.last_band = band;
+        self.band_memory = *memory;
+        log::info!("NVS write: band state");
+        Ok(())
+    }
+}
+
+fn encode_band_state(
+    band: u8,
+    memory: &[Option<BandMemory>; BAND_COUNT],
+) -> [u8; BAND_STATE_BYTES] {
+    let mut bytes = [0; BAND_STATE_BYTES];
+    bytes[0] = band;
+    for (index, memory) in memory.iter().enumerate() {
+        let Some(memory) = memory else {
+            continue;
+        };
+        let offset = 1 + index * BAND_MEMORY_BYTES;
+        bytes[offset] = 1;
+        bytes[offset + 1..offset + 5].copy_from_slice(&memory.freq_khz.to_le_bytes());
+        bytes[offset + 5..offset + 7].copy_from_slice(&memory.step_khz.to_le_bytes());
+        bytes[offset + 7] = memory.mode as u8;
+    }
+    bytes
+}
+
+fn decode_band_state(bytes: &[u8]) -> Option<(u8, [Option<BandMemory>; BAND_COUNT])> {
+    if bytes.len() != BAND_STATE_BYTES {
+        return None;
+    }
+
+    let mut memory = [None; BAND_COUNT];
+    for (index, slot) in memory.iter_mut().enumerate() {
+        let offset = 1 + index * BAND_MEMORY_BYTES;
+        if bytes[offset] == 0 {
+            continue;
+        }
+        let freq_khz = u32::from_le_bytes(bytes[offset + 1..offset + 5].try_into().ok()?);
+        let step_khz = u16::from_le_bytes(bytes[offset + 5..offset + 7].try_into().ok()?);
+        let mode = Mode::try_from(bytes[offset + 7]).ok()?;
+        *slot = Some(BandMemory {
+            freq_khz,
+            step_khz,
+            mode,
+        });
+    }
+    Some((bytes[0], memory))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn band_state_round_trips() {
+        let mut memory = [None; BAND_COUNT];
+        memory[3] = Some(BandMemory {
+            freq_khz: 1_000,
+            step_khz: 9,
+            mode: Mode::Am,
+        });
+        let bytes = encode_band_state(3, &memory);
+        assert_eq!(decode_band_state(&bytes), Some((3, memory)));
+        assert!(decode_band_state(&bytes[..10]).is_none());
     }
 }

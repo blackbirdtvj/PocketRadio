@@ -98,10 +98,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     let volume = settings.volume(headphones);
-    let state = Arc::new(Mutex::new(RadioState {
+    let mut initial_state = RadioState {
         volume,
         ..RadioState::default()
-    }));
+    };
+    initial_state.restore(settings.last_band, settings.band_memory);
+    let state = Arc::new(Mutex::new(initial_state));
     let settings = Arc::new(Mutex::new(settings));
     let (command_sender, command_receiver) = mpsc::channel();
     // The typed GPIO20/21 peripherals remain unused; pinout selects the encoder pins.

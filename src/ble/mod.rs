@@ -17,7 +17,7 @@ use esp32_nimble::{
 use crate::state::{CmdSender, SharedState};
 use service::RadioGatt;
 
-const DEVICE_NAME: &str = "PocketRadio";
+const DEVICE_NAME: &str = "POCKETRADIO";
 const ADV_MIN_INTERVAL: u16 = 1600;
 const ADV_MAX_INTERVAL: u16 = 3200;
 const CONN_MIN_INTERVAL: u16 = 80;

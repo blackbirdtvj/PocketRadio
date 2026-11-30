@@ -1,6 +1,9 @@
+#![allow(dead_code)]
+
 /// GPIO pin assignments for the Pocket Radio hardware.
 pub const HEADPHONE_DETECT: u8 = 0; // IO0
 pub const HEADPHONE_DETECT_ACTIVE_LEVEL: u8 = 0;
+
 pub const BATTERY_ADC: u8 = 3; // IO3
 pub const MW_SW: u8 = 4; // IO4
 pub const MW_SW_ACTIVE_LEVEL: u8 = 0;
