@@ -2,14 +2,13 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use esp_idf_svc::{
     hal::gpio::{Input, InputPin, InterruptType, PinDriver, Pull},
-    sys::{
-        esp, esp_sleep_enable_gpio_wakeup, esp_timer_get_time, gpio_get_level,
-        gpio_int_type_t_GPIO_INTR_HIGH_LEVEL, gpio_int_type_t_GPIO_INTR_LOW_LEVEL,
-        gpio_intr_enable, gpio_wakeup_enable, EspError,
-    },
+    sys::{esp_timer_get_time, gpio_get_level, gpio_intr_enable, EspError},
 };
 
-use crate::state::{Cmd, CmdSender};
+use crate::{
+    power,
+    state::{Cmd, CmdSender},
+};
 
 const DEBOUNCE_US: i64 = 3_000;
 const ACCELERATION_TABLE: [(i64, i32); 3] = [(15_000, 4), (40_000, 2), (i64::MAX, 1)];
@@ -69,7 +68,6 @@ impl<'d, C: EncoderContext> Encoder<'d, C> {
         }
         configure_wakeup(pin_a_id)?;
         configure_wakeup(pin_b_id)?;
-        esp!(unsafe { esp_sleep_enable_gpio_wakeup() })?;
 
         unsafe {
             pin_a.subscribe(move || on_edge(pin_a_id, pin_a_id, pin_b_id))?;
@@ -155,16 +153,7 @@ fn read_state(pin_a: u8, pin_b: u8) -> u8 {
 
 fn configure_wakeup(pin: u8) -> Result<(), EspError> {
     let level = unsafe { gpio_get_level(pin as _) };
-    esp!(unsafe {
-        gpio_wakeup_enable(
-            pin as _,
-            if level == 0 {
-                gpio_int_type_t_GPIO_INTR_HIGH_LEVEL
-            } else {
-                gpio_int_type_t_GPIO_INTR_LOW_LEVEL
-            },
-        )
-    })
+    power::enable_gpio_wakeup(pin, level == 0)
 }
 
 fn on_edge(triggered_pin: u8, pin_a: u8, pin_b: u8) {
@@ -178,4 +167,5 @@ fn on_edge(triggered_pin: u8, pin_a: u8, pin_b: u8) {
         // PinDriver disables the triggered pin before invoking its callback.
         gpio_intr_enable(triggered_pin as _);
     }
+    crate::wake_main();
 }

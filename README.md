@@ -13,64 +13,152 @@ All multi-byte values are little-endian. **All frequencies are kHz**, including 
 (98.8 MHz is `98800`). **BLE volume is 0-100** and is mapped to the Si4732's 0-63
 range by the radio implementation.
 
-| id | Name | Length | Access | Meaning |
-|---|---|---|---|---|
-| 2 | `freq` | u32 | read/write/notify | Current frequency in kHz. Writes are clamped to the active band and snapped to its step grid. |
-| 3 | `volume` | u8 | read/write/notify | Volume 0-100. |
-| 4 | `band` | u8 | read/write/notify | Band-table index. Switching restores that band's remembered frequency, step, and mode. |
-| 5 | `power` | u8 | read/write/notify | 0 = off, 1 = on. |
-| 6 | `status` | 3 bytes | read/notify | RSSI u8, SNR u8, stereo u8. Notified about once per second and after tuning or band changes. |
-| 7 | `rds` | UTF-8 | read/notify | RDS text; the mock provides a frequency-derived PS name on FM stations. |
-| 8 | `mode` | u8 | read/write/notify | 0 = FM, 1 = AM, 2 = LSB, 3 = USB. FM is valid only on band 0; other modes require another band. LSB/USB require `SSB_ENABLED`. |
-| 9 | `step` | u16 | read/write/notify | Tuning step in kHz. FM: 50, 100, 200. AM/SSB: 1, 5, 9, 10. Changing step re-snaps frequency. |
-| 10 | `mute` | u8 | read/write/notify | 0 = unmuted, 1 = muted. Does not change the stored volume. |
-| 11 | `seek` | i8 | read/write/notify | Write 1 = up, -1 = down, 0 = stop. Value reports the current direction. Seek wraps within the band and is unavailable in LSB/USB. |
-| 12 | `rx_config` | 4 bytes | read/write/notify | Bandwidth index u8 (clamped to 0-6), AGC u8 (0-1), attenuation u8 (0-37), soft mute u8 (0-32). Bandwidth indices select 6, 4, 3, 2, 1, 1.8, 2.5 kHz in Si4732 order. Attenuation applies only with AGC off; AM bandwidth is stored but not applied in FM. |
-| 13 | `caps` | u8 | read | Bit 0 mirrors `SSB_ENABLED`; reserved bits are zero. |
+| id  | Name        | Length  | Access                                   | Meaning                                                                                                                                                                                                                                                   |
+| --- | ----------- | ------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 2   | `freq`      | u32     | read/write/write-without-response/notify | Current frequency in kHz. Writes are clamped to the active band and snapped to its step grid.                                                                                                                                                             |
+| 3   | `volume`    | u8      | read/write/write-without-response/notify | Volume 0-100.                                                                                                                                                                                                                                             |
+| 4   | `band`      | u8      | read/write/notify                        | Band-table index. Switching restores that band's remembered frequency, step, and mode.                                                                                                                                                                    |
+| 5   | `power`     | u8      | read/write/notify                        | 0 = radio chip off, 1 = radio chip on. The ESP32 and BLE stay running in both states; power-on restores the retained radio state.                                                                                                                         |
+| 6   | `status`    | 3 bytes | read/notify                              | RSSI u8, SNR u8, stereo u8. Notified about once per second while powered and subscribed, and after tuning or band changes.                                                                                                                                |
+| 7   | `rds`       | UTF-8   | read/notify                              | RDS text; the mock provides a frequency-derived PS name on FM stations.                                                                                                                                                                                   |
+| 8   | `mode`      | u8      | read/write/notify                        | 0 = FM, 1 = AM, 2 = LSB, 3 = USB. FM is valid only on band 0; other modes require another band. LSB/USB require `SSB_ENABLED`.                                                                                                                            |
+| 9   | `step`      | u16     | read/write/notify                        | Tuning step in kHz. FM: 50, 100, 200. AM/SSB: 1, 5, 9, 10. Changing step re-snaps frequency.                                                                                                                                                              |
+| 10  | `mute`      | u8      | read/write/notify                        | 0 = unmuted, 1 = muted. Does not change the stored volume.                                                                                                                                                                                                |
+| 11  | `seek`      | i8      | read/write/notify                        | Write 1 = up, -1 = down, 0 = stop. Value reports the current direction. Seek wraps within the band and is unavailable in LSB/USB.                                                                                                                         |
+| 12  | `rx_config` | 4 bytes | read/write/notify                        | Bandwidth index u8 (clamped to 0-6), AGC u8 (0-1), attenuation u8 (0-37), soft mute u8 (0-32). Bandwidth indices select 6, 4, 3, 2, 1, 1.8, 2.5 kHz in Si4732 order. Attenuation applies only with AGC off; AM bandwidth is stored but not applied in FM. |
+| 13  | `caps`      | u8      | read                                     | Bit 0 mirrors `SSB_ENABLED`; reserved bits are zero.                                                                                                                                                                                                      |
 
 Every writable characteristic also supports read and notify. Notifications contain
 actual state after clamping, snapping, band restoration, and seek updates. Invalid
 lengths and values are rejected without panicking; values with a defined clamp are
 clamped instead.
 
+Frequency and volume accept both acknowledged writes and writes without response.
+On connection, the firmware requests a 15-30 ms interval, zero peripheral latency,
+and a 4-second supervision timeout. After 5 seconds without a characteristic write,
+it requests a 100-150 ms interval with the same zero latency and supervision timeout.
+The first write after idle queues an immediate request for the fast parameters again.
+The central selects the final values and may reject either request or choose different
+ones; every connection-parameter update and its negotiated values are logged. Radio
+commands are queued without blocking the BLE write callback, and queued frequency
+or volume commands collapse to their newest values. Frequency and volume
+notifications are limited to at most 20 per second and contain only actual state
+changes, with the final value retained for the next notification window.
+
+Advertising remains unchanged at a requested 1000-2000 ms interval (0.625 ms units).
+This limits advertising radio activity to roughly one event every 1-2 seconds, plus
+scan responses, reducing disconnected current at the cost of slower discovery.
+
 ### Bands
 
 | Index | Name | Min kHz | Max kHz | Intended default mode | Default step kHz |
-|---|---|---|---|---|---|
-| 0 | VHF | 64000 | 108000 | FM | 100 |
-| 1 | ALL | 150 | 30000 | AM | 5 |
-| 2 | MW1 | 150 | 1800 | AM | 9 |
-| 3 | MW2 | 495 | 1701 | AM | 9 |
-| 4 | MW3 | 1700 | 3500 | AM | 5 |
-| 5 | 90M | 3000 | 3500 | AM | 5 |
-| 6 | 75M | 3500 | 4000 | AM | 5 |
-| 7 | 60M | 4000 | 5100 | AM | 5 |
-| 8 | 49M | 5000 | 7000 | AM | 5 |
-| 9 | 41M | 7000 | 9000 | AM | 5 |
-| 10 | 31M | 9000 | 11000 | AM | 5 |
-| 11 | 25M | 11000 | 13000 | AM | 5 |
-| 12 | 22M | 13500 | 13900 | AM | 5 |
-| 13 | 19M | 15100 | 15900 | AM | 5 |
-| 14 | 16M | 17400 | 18100 | AM | 5 |
-| 15 | 15M | 18900 | 19100 | AM | 5 |
-| 16 | 13M | 21500 | 21900 | AM | 5 |
-| 17 | 11M | 25600 | 26100 | AM | 5 |
-| 18 | 160M | 1800 | 2000 | LSB | 1 |
-| 19 | 80M | 3500 | 4000 | LSB | 1 |
-| 20 | 40M | 7000 | 7300 | LSB | 1 |
-| 21 | 30M | 10000 | 10200 | LSB | 1 |
-| 22 | 20M | 14000 | 14400 | USB | 1 |
-| 23 | 17M | 18000 | 18200 | USB | 1 |
-| 24 | 15M | 21000 | 21500 | USB | 1 |
-| 25 | 12M | 24800 | 25000 | USB | 1 |
-| 26 | 10M | 28000 | 29700 | USB | 1 |
-| 27 | CB | 25000 | 28000 | AM | 10 |
+| ----- | ---- | ------- | ------- | --------------------- | ---------------- |
+| 0     | VHF  | 64000   | 108000  | FM                    | 100              |
+| 1     | ALL  | 150     | 30000   | AM                    | 5                |
+| 2     | MW1  | 150     | 1800    | AM                    | 9                |
+| 3     | MW2  | 495     | 1701    | AM                    | 9                |
+| 4     | MW3  | 1700    | 3500    | AM                    | 5                |
+| 5     | 90M  | 3000    | 3500    | AM                    | 5                |
+| 6     | 75M  | 3500    | 4000    | AM                    | 5                |
+| 7     | 60M  | 4000    | 5100    | AM                    | 5                |
+| 8     | 49M  | 5000    | 7000    | AM                    | 5                |
+| 9     | 41M  | 7000    | 9000    | AM                    | 5                |
+| 10    | 31M  | 9000    | 11000   | AM                    | 5                |
+| 11    | 25M  | 11000   | 13000   | AM                    | 5                |
+| 12    | 22M  | 13500   | 13900   | AM                    | 5                |
+| 13    | 19M  | 15100   | 15900   | AM                    | 5                |
+| 14    | 16M  | 17400   | 18100   | AM                    | 5                |
+| 15    | 15M  | 18900   | 19100   | AM                    | 5                |
+| 16    | 13M  | 21500   | 21900   | AM                    | 5                |
+| 17    | 11M  | 25600   | 26100   | AM                    | 5                |
+| 18    | 160M | 1800    | 2000    | LSB                   | 1                |
+| 19    | 80M  | 3500    | 4000    | LSB                   | 1                |
+| 20    | 40M  | 7000    | 7300    | LSB                   | 1                |
+| 21    | 30M  | 10000   | 10200   | LSB                   | 1                |
+| 22    | 20M  | 14000   | 14400   | USB                   | 1                |
+| 23    | 17M  | 18000   | 18200   | USB                   | 1                |
+| 24    | 15M  | 21000   | 21500   | USB                   | 1                |
+| 25    | 12M  | 24800   | 25000   | USB                   | 1                |
+| 26    | 10M  | 28000   | 29700   | USB                   | 1                |
+| 27    | CB   | 25000   | 28000   | AM                    | 10               |
 
 Band 0 defaults to 98800 kHz. Other bands default to their midpoint snapped to the
 step grid. While `SSB_ENABLED` is false, bands 18-26 effectively default to AM.
 
 Each band remembers frequency, step, and mode. Band memory, last band, and volume
 are persisted through NVS with a 10-second debounce.
+
+## Low-power operation
+
+The firmware uses BLE modem sleep and FreeRTOS tickless idle for automatic light
+sleep, not deep sleep. `src/power.rs` configures dynamic frequency scaling from
+40 to 160 MHz and enables light sleep. BLE and timer wake-up remain enabled, the
+connection stays up and peripheral latency remains zero. The connection interval
+adapts between 15-30 ms while active and 100-150 ms after 5 seconds idle, subject to
+the central accepting each request.
+
+The BLE notifier waits for state-change events rather than polling. The radio
+thread blocks when idle and runs its 1 Hz status update only while the radio is
+powered and a client is subscribed to `status`. Powering off mutes the mock chip,
+cancels seek, clears status, and stops status updates without changing the saved
+band, frequency, step, mode, volume, mute, or receiver configuration. Powering on
+restores that state. Release builds reduce application logging to warnings and
+errors after initialization.
+
+The default `sdkconfig.defaults` enables `CONFIG_PM_ENABLE`,
+`CONFIG_FREERTOS_USE_TICKLESS_IDLE`, `CONFIG_BT_CTRL_MODEM_SLEEP`,
+`CONFIG_BT_CTRL_MODEM_SLEEP_MODE_1`, `CONFIG_ESP_PHY_MAC_BB_PD`, and
+`CONFIG_BT_CTRL_MAIN_XTAL_PU_DURING_LIGHT_SLEEP`. The default BLE sleep clock is
+the main crystal (`CONFIG_BT_CTRL_LPCLK_SEL_MAIN_XTAL`); the RTC uses
+`CONFIG_RTC_CLK_SRC_INT_RC`.
+
+`CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION` keeps automatic light sleep disabled while the
+USB Serial/JTAG port has a host connection. ESP-IDF monitors the connection and holds
+a no-light-sleep PM lock only while the host is attached, keeping USB logs and
+flashing usable. A battery or power-only USB supply has no USB host connection, so
+automatic light sleep remains available. This option does not prevent manually
+requested light sleep.
+
+For a fitted external 32.768 kHz crystal, change the generated sdkconfig (or the
+defaults before regenerating it) to:
+
+```ini
+CONFIG_BT_CTRL_LPCLK_SEL_MAIN_XTAL=n
+CONFIG_BT_CTRL_LPCLK_SEL_EXT_32K_XTAL=y
+CONFIG_RTC_CLK_SRC_INT_RC=n
+CONFIG_RTC_CLK_SRC_EXT_CRYS=y
+```
+
+The crystal connects to `XTAL_32K_P`/GPIO0 and `XTAL_32K_N`/GPIO1. The current
+pinout uses GPIO0 for headphone detection and reserves GPIO1 for radio interrupt,
+so those functions must be moved before selecting this option. At BLE init the
+firmware logs the actual source as `BLE sleep clock: ...`. If the external crystal
+is selected but not detected, it logs a warning because ESP-IDF falls back to the
+main XTAL.
+
+GPIO light-sleep wake-up is available on any ESP32-C3 GPIO (GPIO0-21), subject to
+each pin's other hardware restrictions. `power::enable_gpio_wakeup` is the helper
+for future inputs. The existing headphone, MW switch, BOOT button, and encoder
+inputs use GPIO wake-up; no additional pins are assigned. GPIO0-5 are the RTC-capable
+pins, but RTC-only deep-sleep wake-up is intentionally not used. No application PM
+locks are held while idle; ESP-IDF peripheral drivers manage transaction locks.
+
+To measure current, use a battery or power-only USB supply, not PC USB: an attached
+USB host deliberately prevents light sleep. First disconnect or switch off the
+external radio-chip load. Check the init log for
+`power: DFS 40-160 MHz, auto light sleep enabled` and the actual BLE clock source.
+Espressif's BLE power-save example gives typical ESP32-C3 light-sleep figures of
+about **2.3 mA with the main XTAL** and **140 uA with an external 32 kHz crystal**,
+with no radio-chip load. Advertising, an active central, notifications, seek, GPIO
+activity, and NVS writes increase the average. Compare main XTAL versus 32 kHz, BLE
+disconnected versus connected, and radio on versus off; the radio chip's own supply
+current must be measured separately. In particular, record connected-idle current
+before the 5-second transition and after the central applies relaxed parameters,
+connected-active current while tuning, and the latency of the first command after
+idle. Parameter requests are advisory, so verify the logged interval in each case.
+
+If USB becomes unavailable during development, hold GPIO9/BOOT, reset the board,
+and flash while BOOT is held. Release BOOT and reset again to run the new firmware.
 
 ## Checks
 

@@ -1,14 +1,20 @@
-use std::sync::Arc;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex as StdMutex},
+    time::Instant,
+};
 
 use esp32_nimble::{
     cpfd::{ChrFormat, ChrUnit, Cpfd},
     utilities::{mutex::Mutex, BleUuid},
-    uuid128, BLECharacteristic, BLEServer, DescriptorProperties, NimbleProperties, OnWriteArgs,
+    uuid128, BLECharacteristic, BLEServer, DescriptorProperties, NimbleProperties, NimbleSub,
+    OnWriteArgs,
 };
 
+use super::SharedConnectionState;
 use crate::state::{
     valid_band, valid_mode, valid_step, Cmd, CmdSender, Mode, RadioState, RxConfig, SharedState,
-    SSB_ENABLED, VOLUME_MAX,
+    SharedStateEvents, SSB_ENABLED, VOLUME_MAX,
 };
 
 pub const SERVICE_UUID: BleUuid = uuid128!("7a4f0001-2ef3-4f35-9c2d-67f0eb13ab01");
@@ -31,6 +37,27 @@ const COMMAND_FAILED: u8 = esp_idf_svc::sys::BLE_ATT_ERR_UNLIKELY as u8;
 const RDS_MAX_BYTES: usize = 64;
 
 type Characteristic = Arc<Mutex<BLECharacteristic>>;
+pub type SharedStatusSubscriptions = Arc<StatusSubscriptions>;
+
+#[derive(Default)]
+pub struct StatusSubscriptions {
+    connections: StdMutex<BTreeSet<u16>>,
+}
+
+impl StatusSubscriptions {
+    pub fn update(&self, connection: u16, subscribed: bool, commands: &CmdSender) {
+        let active = {
+            let mut connections = self.connections.lock().unwrap();
+            if subscribed {
+                connections.insert(connection);
+            } else {
+                connections.remove(&connection);
+            }
+            !connections.is_empty()
+        };
+        let _ = commands.send(Cmd::SetStatusSubscribed(active));
+    }
+}
 
 #[derive(Clone)]
 pub struct RadioGatt {
@@ -54,6 +81,9 @@ impl RadioGatt {
         initial: &RadioState,
         commands: CmdSender,
         state: SharedState,
+        events: SharedStateEvents,
+        connections: SharedConnectionState,
+        status_subscriptions: SharedStatusSubscriptions,
     ) -> Self {
         let service = server.create_service(SERVICE_UUID);
         let mut service = service.lock();
@@ -61,8 +91,9 @@ impl RadioGatt {
             NimbleProperties::READ | NimbleProperties::WRITE | NimbleProperties::NOTIFY;
         let read_notify = NimbleProperties::READ | NimbleProperties::NOTIFY;
 
-        let freq = service.create_characteristic(FREQ_UUID, read_write_notify);
-        let volume = service.create_characteristic(VOLUME_UUID, read_write_notify);
+        let fast_read_write_notify = read_write_notify | NimbleProperties::WRITE_NO_RSP;
+        let freq = service.create_characteristic(FREQ_UUID, fast_read_write_notify);
+        let volume = service.create_characteristic(VOLUME_UUID, fast_read_write_notify);
         let band = service.create_characteristic(BAND_UUID, read_write_notify);
         let power = service.create_characteristic(POWER_UUID, read_write_notify);
         let status = service.create_characteristic(STATUS_UUID, read_notify);
@@ -87,15 +118,34 @@ impl RadioGatt {
         add_descriptors(&rx_config, b"RX Config", None);
         add_descriptors(&caps, b"Capabilities", Some(ChrFormat::Uint8));
 
+        let status_commands = commands.clone();
+        status.lock().on_subscribe(move |_, desc, subscription| {
+            status_subscriptions.update(
+                desc.conn_handle(),
+                subscription.contains(NimbleSub::NOTIFY),
+                &status_commands,
+            );
+        });
+
         let freq_commands = commands.clone();
+        let freq_events = events.clone();
+        let freq_connections = connections.clone();
         freq.lock().on_write(move |args| {
             let Some(value) = exact_u32(args) else {
                 return;
             };
-            send_command(args, &freq_commands, Cmd::SetFreq(value));
+            send_command(
+                args,
+                &freq_commands,
+                &freq_events,
+                &freq_connections,
+                Cmd::SetFreq(value),
+            );
         });
 
         let volume_commands = commands.clone();
+        let volume_events = events.clone();
+        let volume_connections = connections.clone();
         volume.lock().on_write(move |args| {
             let Some(value) = exact_u8(args) else {
                 return;
@@ -103,11 +153,15 @@ impl RadioGatt {
             send_command(
                 args,
                 &volume_commands,
+                &volume_events,
+                &volume_connections,
                 Cmd::SetVolume(value.min(VOLUME_MAX)),
             );
         });
 
         let band_commands = commands.clone();
+        let band_events = events.clone();
+        let band_connections = connections.clone();
         band.lock().on_write(move |args| {
             let Some(value) = exact_u8(args) else {
                 return;
@@ -117,10 +171,18 @@ impl RadioGatt {
                 args.reject_with_error_code(INVALID_VALUE);
                 return;
             }
-            send_command(args, &band_commands, Cmd::SetBand(value));
+            send_command(
+                args,
+                &band_commands,
+                &band_events,
+                &band_connections,
+                Cmd::SetBand(value),
+            );
         });
 
         let power_commands = commands.clone();
+        let power_events = events.clone();
+        let power_connections = connections.clone();
         power.lock().on_write(move |args| {
             let Some(value) = exact_u8(args) else {
                 return;
@@ -134,10 +196,18 @@ impl RadioGatt {
                     return;
                 }
             };
-            send_command(args, &power_commands, Cmd::SetPower(enabled));
+            send_command(
+                args,
+                &power_commands,
+                &power_events,
+                &power_connections,
+                Cmd::SetPower(enabled),
+            );
         });
 
         let mode_commands = commands.clone();
+        let mode_events = events.clone();
+        let mode_connections = connections.clone();
         let mode_state = state.clone();
         mode.lock().on_write(move |args| {
             let Some(value) = exact_u8(args) else {
@@ -154,10 +224,18 @@ impl RadioGatt {
                 args.reject_with_error_code(INVALID_VALUE);
                 return;
             }
-            send_command(args, &mode_commands, Cmd::SetMode(mode));
+            send_command(
+                args,
+                &mode_commands,
+                &mode_events,
+                &mode_connections,
+                Cmd::SetMode(mode),
+            );
         });
 
         let step_commands = commands.clone();
+        let step_events = events.clone();
+        let step_connections = connections.clone();
         let step_state = state.clone();
         step.lock().on_write(move |args| {
             let Some(value) = exact_u16(args) else {
@@ -169,10 +247,18 @@ impl RadioGatt {
                 args.reject_with_error_code(INVALID_VALUE);
                 return;
             }
-            send_command(args, &step_commands, Cmd::SetStep(value));
+            send_command(
+                args,
+                &step_commands,
+                &step_events,
+                &step_connections,
+                Cmd::SetStep(value),
+            );
         });
 
         let mute_commands = commands.clone();
+        let mute_events = events.clone();
+        let mute_connections = connections.clone();
         mute.lock().on_write(move |args| {
             let Some(value) = exact_u8(args) else {
                 return;
@@ -186,10 +272,18 @@ impl RadioGatt {
                     return;
                 }
             };
-            send_command(args, &mute_commands, Cmd::SetMute(muted));
+            send_command(
+                args,
+                &mute_commands,
+                &mute_events,
+                &mute_connections,
+                Cmd::SetMute(muted),
+            );
         });
 
         let seek_commands = commands.clone();
+        let seek_events = events.clone();
+        let seek_connections = connections.clone();
         let seek_state = state;
         seek.lock().on_write(move |args| {
             let Some(direction) = exact_i8(args) else {
@@ -205,7 +299,13 @@ impl RadioGatt {
                 args.reject_with_error_code(INVALID_VALUE);
                 return;
             }
-            send_command(args, &seek_commands, Cmd::SetSeek(direction));
+            send_command(
+                args,
+                &seek_commands,
+                &seek_events,
+                &seek_connections,
+                Cmd::SetSeek(direction),
+            );
         });
 
         let rx_config_commands = commands;
@@ -213,7 +313,13 @@ impl RadioGatt {
             let Some(config) = exact_rx_config(args) else {
                 return;
             };
-            send_command(args, &rx_config_commands, Cmd::SetRxConfig(config));
+            send_command(
+                args,
+                &rx_config_commands,
+                &events,
+                &connections,
+                Cmd::SetRxConfig(config),
+            );
         });
 
         let gatt = Self {
@@ -362,11 +468,23 @@ fn exact_rx_config(args: &mut OnWriteArgs) -> Option<RxConfig> {
     }
 }
 
-fn send_command(args: &mut OnWriteArgs, commands: &CmdSender, command: Cmd) {
+fn send_command(
+    args: &mut OnWriteArgs,
+    commands: &CmdSender,
+    events: &SharedStateEvents,
+    connections: &SharedConnectionState,
+    command: Cmd,
+) {
     if commands.send(command).is_err() {
         log::error!("radio command queue is disconnected");
         args.reject_with_error_code(COMMAND_FAILED);
+        return;
     }
+    connections
+        .lock()
+        .unwrap()
+        .write(args.desc().conn_handle(), Instant::now());
+    events.notify();
 }
 
 fn status_bytes(state: &RadioState) -> [u8; 3] {

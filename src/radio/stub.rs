@@ -1,6 +1,6 @@
 use crate::state::{
     band_definition, snap_frequency_with_step, valid_band, valid_mode, valid_step, BandMemory, Cmd,
-    Mode, RadioState, SharedState, VOLUME_MAX,
+    Mode, RadioState, SharedState, SharedStateEvents, VOLUME_MAX,
 };
 
 const SEEK_MIN_STEPS: u8 = 3;
@@ -8,13 +8,14 @@ const STATION_RSSI_THRESHOLD: u8 = 30;
 
 pub struct StubRadio {
     state: SharedState,
+    events: SharedStateEvents,
     tick: u64,
     seek_steps: u8,
     chip_volume: u8,
 }
 
 impl StubRadio {
-    pub fn new(state: SharedState) -> Self {
+    pub fn new(state: SharedState, events: SharedStateEvents) -> Self {
         let chip_volume = {
             let state = state.lock().unwrap();
             if state.muted {
@@ -25,6 +26,7 @@ impl StubRadio {
         };
         Self {
             state,
+            events,
             tick: 0,
             seek_steps: 0,
             chip_volume,
@@ -74,11 +76,18 @@ impl StubRadio {
                 self.update_signal(&mut state);
             }
             Cmd::SetPower(power) => {
-                log::debug!("stub radio: set power to {power}");
+                if state.power == power {
+                    return;
+                }
+                log::debug!("stub radio: power {}", if power { "on" } else { "off" });
                 state.power = power;
+                state.seek = 0;
+                self.seek_steps = 0;
+                self.update_chip_volume(&state);
                 if power {
                     self.update_signal(&mut state);
                 } else {
+                    state.status_generation = state.status_generation.wrapping_add(1);
                     clear_status(&mut state);
                 }
             }
@@ -111,7 +120,9 @@ impl StubRadio {
                 log::debug!("stub radio: set mute to {muted}");
             }
             Cmd::SetSeek(direction) => {
-                if !matches!(direction, -1..=1) || (direction != 0 && state.mode.is_ssb()) {
+                if !matches!(direction, -1..=1)
+                    || (direction != 0 && (state.mode.is_ssb() || !state.power))
+                {
                     return;
                 }
                 state.seek = direction;
@@ -131,15 +142,25 @@ impl StubRadio {
                     log::debug!("stub radio: AM bandwidth stored but not applied in FM");
                 }
             }
-            Cmd::AdjustVolume(_) | Cmd::SetHeadphonesDetected(_) | Cmd::SetBle(_) => {}
+            Cmd::AdjustVolume(_)
+            | Cmd::SetHeadphonesDetected(_)
+            | Cmd::SetBle(_)
+            | Cmd::SetStatusSubscribed(_) => {}
         }
+        drop(state);
+        self.events.notify();
     }
 
     pub fn simulate(&mut self) {
+        if !self.state.lock().unwrap().power {
+            return;
+        }
         self.tick = self.tick.wrapping_add(1);
         let shared = self.state.clone();
         let mut state = shared.lock().unwrap();
         self.update_signal(&mut state);
+        drop(state);
+        self.events.notify();
     }
 
     pub fn seek_step(&mut self) {
@@ -174,10 +195,12 @@ impl StubRadio {
             self.seek_steps = 0;
             log::debug!("stub radio: seek found station at {} kHz", state.freq_khz);
         }
+        drop(state);
+        self.events.notify();
     }
 
     fn update_chip_volume(&mut self, state: &RadioState) {
-        self.chip_volume = if state.muted {
+        self.chip_volume = if state.muted || !state.power {
             0
         } else {
             volume_to_chip(state.volume)
@@ -262,7 +285,10 @@ mod tests {
 
     fn radio() -> (StubRadio, SharedState) {
         let state = Arc::new(Mutex::new(RadioState::default()));
-        (StubRadio::new(state.clone()), state)
+        (
+            StubRadio::new(state.clone(), Arc::new(Default::default())),
+            state,
+        )
     }
 
     #[test]
@@ -320,6 +346,46 @@ mod tests {
         assert_eq!(state.lock().unwrap().freq_khz, 98_800);
         radio.apply(Cmd::SetFreq(98_875));
         assert_eq!(state.lock().unwrap().freq_khz, 98_850);
+    }
+
+    #[test]
+    fn power_off_preserves_and_restores_radio_state() {
+        let (mut radio, state) = radio();
+        radio.apply(Cmd::SetBand(1));
+        radio.apply(Cmd::SetStep(9));
+        radio.apply(Cmd::SetFreq(1_005));
+        radio.apply(Cmd::SetVolume(73));
+        radio.apply(Cmd::SetRxConfig(crate::state::RxConfig {
+            bandwidth: 2,
+            agc: 0,
+            attenuation: 12,
+            softmute: 4,
+        }));
+        radio.apply(Cmd::SetSeek(1));
+
+        radio.apply(Cmd::SetPower(false));
+        let off_generation = state.lock().unwrap().status_generation;
+        radio.simulate();
+        {
+            let state = state.lock().unwrap();
+            assert!(!state.power);
+            assert_eq!(state.seek, 0);
+            assert_eq!((state.rssi, state.snr, state.stereo), (0, 0, false));
+            assert!(state.rds.is_empty());
+            assert_eq!(state.status_generation, off_generation);
+            assert_eq!(radio.chip_volume, 0);
+        }
+
+        radio.apply(Cmd::SetPower(true));
+        let state = state.lock().unwrap();
+        assert!(state.power);
+        assert_eq!((state.band, state.freq_khz, state.step_khz), (1, 1_005, 9));
+        assert_eq!(state.mode, Mode::Am);
+        assert_eq!(state.volume, 73);
+        assert!(!state.muted);
+        assert_eq!(state.rx_config.bandwidth, 2);
+        assert_eq!(state.rx_config.attenuation, 12);
+        assert_eq!(radio.chip_volume, 46);
     }
 
     #[test]

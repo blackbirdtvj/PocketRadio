@@ -1,4 +1,10 @@
-use std::sync::{mpsc::Sender, Arc, Mutex};
+use std::{
+    sync::{
+        mpsc::{Receiver, Sender},
+        Arc, Condvar, Mutex,
+    },
+    time::Duration,
+};
 
 pub const BAND_FM: u8 = 0;
 pub const VOLUME_MAX: u8 = 100;
@@ -384,6 +390,7 @@ pub enum Cmd {
     SetBand(u8),
     SetPower(bool),
     SetBle(bool),
+    SetStatusSubscribed(bool),
     SetMode(Mode),
     SetStep(u16),
     SetMute(bool),
@@ -393,6 +400,65 @@ pub enum Cmd {
 
 pub type CmdSender = Sender<Cmd>;
 pub type SharedState = Arc<Mutex<RadioState>>;
+pub type SharedStateEvents = Arc<StateEvents>;
+
+#[derive(Default)]
+pub struct StateEvents {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl StateEvents {
+    pub fn notify(&self) {
+        let mut generation = self.generation.lock().unwrap();
+        *generation = generation.wrapping_add(1);
+        drop(generation);
+        self.changed.notify_all();
+    }
+
+    pub fn generation(&self) -> u64 {
+        *self.generation.lock().unwrap()
+    }
+
+    pub fn wait(&self, observed: &mut u64, timeout: Option<Duration>) {
+        let mut generation = self.generation.lock().unwrap();
+        if *observed == *generation {
+            generation = if let Some(timeout) = timeout {
+                self.changed.wait_timeout(generation, timeout).unwrap().0
+            } else {
+                self.changed.wait(generation).unwrap()
+            };
+        }
+        *observed = *generation;
+    }
+}
+
+pub const fn should_poll_status(power: bool, status_subscribed: bool) -> bool {
+    power && status_subscribed
+}
+
+pub fn coalesce_commands(first: Cmd, receiver: &Receiver<Cmd>) -> Vec<Cmd> {
+    let mut commands = vec![first];
+    commands.extend(receiver.try_iter());
+    let mut seen_freq = false;
+    let mut seen_volume = false;
+    commands.reverse();
+    commands.retain(|cmd| match cmd {
+        Cmd::SetFreq(_) if seen_freq => false,
+        Cmd::SetFreq(_) => {
+            seen_freq = true;
+            true
+        }
+        Cmd::SetVolume(_) if seen_volume => false,
+        Cmd::SetVolume(_) => {
+            seen_volume = true;
+            true
+        }
+        _ => true,
+    });
+    commands.reverse();
+    commands
+}
 
 pub fn band_definition(band: u8) -> &'static Band {
     BANDS.get(usize::from(band)).unwrap_or(&BANDS[0])
@@ -502,6 +568,39 @@ mod tests {
         assert!(!valid_step(Mode::Fm, 10));
         assert!(valid_step(Mode::Am, 9));
         assert!(!valid_step(Mode::Am, 100));
+    }
+
+    #[test]
+    fn queued_tuning_commands_keep_only_the_newest_values() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(Cmd::SetFreq(98_800)).unwrap();
+        sender.send(Cmd::SetVolume(10)).unwrap();
+        sender.send(Cmd::SetBand(1)).unwrap();
+        sender.send(Cmd::SetFreq(1_000)).unwrap();
+        sender.send(Cmd::SetVolume(20)).unwrap();
+        sender.send(Cmd::SetFreq(1_005)).unwrap();
+        sender.send(Cmd::AdjustVolume(1)).unwrap();
+        sender.send(Cmd::SetVolume(30)).unwrap();
+
+        let commands = coalesce_commands(Cmd::SetFreq(98_700), &receiver);
+        assert!(matches!(
+            commands.as_slice(),
+            [
+                Cmd::SetBand(1),
+                Cmd::SetFreq(1_005),
+                Cmd::AdjustVolume(1),
+                Cmd::SetVolume(30),
+            ]
+        ));
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn status_polling_requires_power_and_a_subscription() {
+        assert!(!should_poll_status(false, false));
+        assert!(!should_poll_status(false, true));
+        assert!(!should_poll_status(true, false));
+        assert!(should_poll_status(true, true));
     }
 
     #[test]
