@@ -50,6 +50,7 @@ pub fn start(
         .lock()
         .map_err(|_| "radio state lock poisoned")?
         .clone();
+    BLEDevice::init();
     let device = BLEDevice::take();
     log_sleep_clock();
     device
